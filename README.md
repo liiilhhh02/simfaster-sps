@@ -1,6 +1,6 @@
 # simfaster
 
-simfaster 为 `phase_inside_ABC_balanced.slx` 构建加速版 Simulink Rapid Accelerator 目标。它使用本机的 Specialized Power Systems（SPS）求解器，在生成的 C 代码中优化 PLL 延时查找和滑动平均状态更新。
+simfaster 为 Simulink SPS 模型构建 Rapid Accelerator 目标。它使用本机的 Specialized Power Systems（SPS）求解器，识别生成的 C 代码中已支持的 PLL 延时查找和滑动平均模式并加以优化。下面的性能和精度数据来自 `phase_inside_ABC_balanced.slx`。
 
 在 Apple Silicon 上，从干净的发布目录重新构建并预热后，完整 4 秒仿真从 MATLAB 函数入口到取得结果用时 **45.24 秒**。所有已记录信号和全局时间向量均与同机原厂 SPS 基准逐位一致。其他复测曾超过 1 分钟，耗时会随运行环境波动。
 
@@ -10,38 +10,37 @@ simfaster 为 `phase_inside_ABC_balanced.slx` 构建加速版 Simulink Rapid Acc
 - SPS 需要在 MATLAB 路径上可用。可在 MATLAB 中运行 `which sfun_spssw_discc_DSS` 检查。本项目只使用本机安装中的 SPS。
 - Mac 的实测环境为 Apple Silicon、MATLAB R2026a Update 3 和单独配置的 R2025b SPS 兼容环境。该跨版本配置不属于本项目。
 - Windows 构建分支通过 MATLAB 生成的批处理文件调用本机工具链，适合从原生 R2025b 和含 SPS 的 Simscape Electrical 环境开始验证。Windows 尚未实机测试。 [MathWorks R2025b 编译器列表](https://www.mathworks.com/content/dam/mathworks/mathworks-dot-com/support/sysreq/files/system-requirements-release-2025b-supported-compilers.pdf#page=3)
-- 优化针对一个特定的模型版本。请自行提供原始模型，并检查文件名和 SHA-256。
-
-| 文件名 | SHA-256 |
-| --- | --- |
-| `phase_inside_ABC_balanced.slx` | `0b050e266891980fdca2a064c62e3e7245c9e1a4e6a42c8147dc3bedd6a5dd26` |
+- 请自行提供模型文件。入口接受另存、改名和修改后的模型。可应用的优化由本机生成的代码结构决定。
 
 ## 在 MATLAB 中运行
 
-将本目录设为 MATLAB 当前文件夹或加入 MATLAB 路径。把 `modelFile` 换成原始 SLX 的绝对路径。
+将本目录设为 MATLAB 当前文件夹或加入 MATLAB 路径。把 `modelFile` 换成你的模型路径。
 
 ```matlab
 modelFile = "C:/work/phase_inside_ABC_balanced.slx";
 [out, elapsed] = run_sps_fast(modelFile);
 ```
 
-默认仿真 4 秒。`out` 为 `Simulink.SimulationOutput`，`elapsed` 为 `sim` 调用的墙钟时间，包含该次仿真的初始化、执行和结束阶段。首次使用需要在 `build/` 下编译目标。后续复用目标时，命令行另显示从函数入口到取得结果的时间。
+默认仿真 4 秒。`out` 为 `Simulink.SimulationOutput`，`elapsed` 为 `sim` 调用的墙钟时间，包含该次仿真的初始化、执行和结束阶段。首次使用需要在 `build/` 下编译目标。再次调用时按文件路径、时间戳和大小决定是否复用缓存。保存修改后的模型再调用入口，会自动构建新目标。后续复用目标时，命令行另显示从函数入口到取得结果的时间。
 
 ```matlab
 % 提前构建目标
 run_sps_fast(modelFile, Action="prepare")
 
-% 在 Simulink 中打开已配置好的原始模型，再点 Run
+% 在 Simulink 中打开已配置好的模型，再点 Run
 run_sps_fast(modelFile, Action="open")
+
+% 模型依赖的外部脚本、工作区参数或数据改变时，主动重建
+run_sps_fast(modelFile, Rebuild=true)
 ```
 
-`Action="open"` 为当前 Simulink 会话配置 Rapid Accelerator 和项目缓存。它使用已验证文件身份的缓存目标，并关闭 Simulink 的目标自动重建检查。编辑模型时，请关闭此窗口，用普通模式重新打开模型。此加速入口会拒绝哈希不同的 SLX。 [MathWorks 关于目标重建的说明](https://www.mathworks.com/help/simulink/ug/code-regeneration-in-accelerated-models.html)
+`Action="open"` 为当前 Simulink 会话配置 Rapid Accelerator 和项目缓存。窗口里的 Run 按钮使用准备时的目标。编辑并保存模型后，再调用一次入口更新目标，然后点 Run。若通过另一个进程覆盖了已打开的模型文件，请关闭并重新打开该文件。 [MathWorks 关于目标重建的说明](https://www.mathworks.com/help/simulink/ug/code-regeneration-in-accelerated-models.html)
 
 ## 优化方式
 
 - 对单调的 PLL 环形历史缓冲区，用二分查找缩短插值区间搜索。缓冲区不满足条件时走原搜索路径。区间确定后继续使用生成代码中的插值公式。
-- 四个滑动平均块直接更新已有的累加状态数组，省去每步复制 9,999 个双精度元素再写回的操作，保持原有浮点累加顺序。
-- 保留模型的 1 µs SPS 采样周期，调用原厂 SPS MEX。优化应用于针对原始模型在本机生成的 C 代码。若生成结构和预期不符，补丁阶段会报错。
+- 滑动平均直接更新已有的累加状态数组，保持原有浮点累加顺序。基准模型有四个相关块，每块每步省去两个含 9,999 个双精度元素的数组复制。
+- 优化保留模型的采样周期，调用本机原厂 SPS MEX。两个优化独立匹配，逐项报告是否启用。两个模式都未匹配时，运行标准 Rapid Accelerator。
 
 ## 复现精度对照
 

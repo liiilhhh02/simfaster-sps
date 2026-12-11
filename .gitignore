@@ -4,7 +4,9 @@ slprj/
 runs/
 *.slxc
 *.slx
+*.slx.r*
 *.mdl
+*.mdl.r*
 *.mat
 *.mex*
 *.dylib

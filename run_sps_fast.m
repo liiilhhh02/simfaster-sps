@@ -4,49 +4,62 @@ arguments
     modelFile (1,1) string
     stopTime (1,1) double {mustBePositive,mustBeFinite} = 4
     options.Action (1,1) string {mustBeMember(options.Action, ["run","prepare","open"])} = "run"
+    options.Rebuild (1,1) logical = false
 end
 totalClock = tic;
 out = [];
 elapsed = NaN;
-project = fileparts(mfilename('fullpath'));
+project = char(canonical_path(fileparts(mfilename('fullpath'))));
 addpath(project);
+modelFile = canonical_path(modelFile);
 [~, model] = fileparts(modelFile);
-assert(model == "phase_inside_ABC_balanced", 'Use the original model filename.');
-originalHash = '0b050e266891980fdca2a064c62e3e7245c9e1a4e6a42c8147dc3bedd6a5dd26';
-assert(strcmp(file_hash(modelFile), originalHash), 'This optimization targets the original SLX.');
+assert(isfile(modelFile), 'Model file not found: %s.', modelFile);
 if bdIsLoaded(model)
-    assert(strcmp(get_param(model, 'Dirty'), 'off') && ...
-        strcmp(file_hash(get_param(model, 'FileName')), originalHash), ...
-        'Use a clean MATLAB session or close the edited model after saving your work.');
+    assert(strcmp(canonical_path(get_param(model, 'FileName')), modelFile), ...
+        'Close the other loaded model named %s before running this file.', model);
+    assert(strcmp(get_param(model, 'Dirty'), 'off'), 'Save the model before running it.');
 end
 
 solver = which('sfun_spssw_discc_DSS');
 assert(~isempty(solver), ...
     'Specialized Power Systems DSS is required on the MATLAB path. See the README.');
-cacheName = ['rapid-fast-o2-' computer('arch') '-' regexp(version,'^\d+(\.\d+)+','match','once')];
-cache = fullfile(project, 'build', cacheName);
-if ~isfolder(cache), mkdir(cache); end
+cacheName = ['rapid-fast-' computer('arch') '-' regexp(version,'^\d+(\.\d+)+','match','once')];
+cacheRoot = fullfile(project, 'build', cacheName, model);
+if ~isfolder(cacheRoot), mkdir(cacheRoot); end
+manifest = fullfile(cacheRoot, 'latest.mat');
+fingerprint = {file_stamp(modelFile), file_stamp(solver), ...
+    file_stamp(fullfile(project, 'run_sps_fast.m')), ...
+    file_stamp(fullfile(project, 'prepare_rapid_kernels.m')), ...
+    file_stamp(fullfile(project, 'rapid_delay_kernel.h'))};
+[cache, kernels] = find_cache(manifest, cacheRoot, model, fingerprint);
+built = options.Rebuild || strlength(cache) == 0;
+if built
+    cache = string(tempname(cacheRoot));
+    mkdir(cache);
+end
 targetFolder = fullfile(cache, 'slprj', 'raccel', model);
-manifest = fullfile(cache, 'verified-target.mat');
-fingerprint = {originalHash, solver, file_hash(solver), ...
-    file_hash(fullfile(project, 'prepare_rapid_kernels.m')), ...
-    file_hash(fullfile(project, 'rapid_delay_kernel.h'))};
 
 previousFiles = Simulink.fileGenControl('getConfig');
 restoreFiles = onCleanup(@() Simulink.fileGenControl('setConfig', 'Config', previousFiles));
 Simulink.fileGenControl('set', 'CacheFolder', cache, 'CodeGenFolder', cache);
 load_system(modelFile);
-built = false;
-if ~matches_cache(manifest, targetFolder, fingerprint)
-    fprintf('Building optimized Rapid Accelerator target in %s\n', cache);
+if built
+    fprintf('Building Rapid Accelerator target in %s\n', cache);
     buildClock = tic;
-    target = build_target(model, cache, targetFolder);
-    targetHash = file_hash(target);
-    [~, name, extension] = fileparts(target);
-    targetName = [char(name) char(extension)];
-    save(manifest, 'targetHash', 'targetName', 'fingerprint');
-    fprintf('One-time target build: %.2f s\n', toc(buildClock));
-    built = true;
+    [target, kernels] = build_target(model, cache, targetFolder);
+    assert(isequal(file_stamp(modelFile), fingerprint{1}), ...
+        'The model file changed during the build. Run again with the saved model.');
+    targetStamp = file_stamp(target);
+    pending = tempname(cacheRoot) + ".mat";
+    save(pending, 'cache', 'targetStamp', 'fingerprint', 'kernels');
+    [ok, message] = movefile(pending, manifest, 'f');
+    assert(ok, '%s', message);
+    fprintf('Target build: %.2f s\n', toc(buildClock));
+end
+if isempty(kernels)
+    fprintf('Using standard Rapid Accelerator. No supported optimization patterns matched.\n');
+else
+    fprintf('Enabled optimizations: %s\n', strjoin(kernels, ', '));
 end
 
 if options.Action == "prepare"
@@ -56,6 +69,7 @@ if options.Action == "open"
     open_system(model);
     set_param(model, 'SimulationMode','rapid-accelerator', 'RapidAcceleratorUpToDateCheck','off', ...
         'StopTime',num2str(stopTime,17));
+    set_param(model, 'Dirty', 'off');
     % Keep the generated files available to the Simulink Run button.
     clear restoreFiles
     Simulink.fileGenControl('set', 'CacheFolder', cache, 'CodeGenFolder', cache);
@@ -76,18 +90,26 @@ if ~built
 end
 end
 
-function valid = matches_cache(manifest, targetFolder, fingerprint)
-valid = false;
+function [cache, kernels] = find_cache(manifest, cacheRoot, model, fingerprint)
+cache = "";
+kernels = strings(1,0);
 if ~isfile(manifest), return; end
-state = load(manifest, 'targetHash', 'targetName', 'fingerprint');
-if ~isfield(state, 'fingerprint') || ~isequal(state.fingerprint, fingerprint)
+state = load(manifest, 'cache', 'targetStamp', 'fingerprint', 'kernels');
+if ~all(isfield(state, {'cache', 'targetStamp', 'fingerprint', 'kernels'})) || ...
+        ~isequal(state.fingerprint, fingerprint)
     return;
 end
-target = fullfile(targetFolder, state.targetName);
-valid = isfile(target) && strcmp(file_hash(target), state.targetHash);
+[parent, ~] = fileparts(state.cache);
+folder = fullfile(state.cache, 'slprj', 'raccel', model);
+target = state.targetStamp{1};
+if strcmp(parent, cacheRoot) && strcmp(fileparts(target), folder) && ...
+        isfile(target) && isequal(file_stamp(target), state.targetStamp)
+    cache = state.cache;
+    kernels = state.kernels;
+end
 end
 
-function target = build_target(model, cache, folder)
+function [target, kernels] = build_target(model, cache, folder)
 before = pwd;
 restoreDirectory = onCleanup(@() cd(before));
 oldOptimization = get_param(model, 'SimCompilerOptimization');
@@ -96,10 +118,14 @@ set_param(model, 'SimCompilerOptimization', 'on');
 cd(cache);
 Simulink.BlockDiagram.buildRapidAcceleratorTarget(model);
 target = find_target(model, folder);
-stockHash = file_hash(target);
 source = fullfile(folder, model + ".c");
-if ~contains(fileread(source), '#include "rapid_delay_kernel.h"')
-    prepare_rapid_kernels(source);
+if isfile(source)
+    kernels = prepare_rapid_kernels(source);
+else
+    kernels = strings(1,0);
+end
+if isempty(kernels)
+    return;
 end
 cd(folder);
 % Force a recompile even on filesystems with one-second timestamp precision.
@@ -107,6 +133,7 @@ for extension = [".o", ".obj"]
     object = fullfile(folder, model + extension);
     if isfile(object), delete(object); end
 end
+delete(target);
 if ispc
     script = model + ".bat";
     assert(isfile(script), 'MATLAB did not generate the Windows build script %s.', script);
@@ -139,7 +166,7 @@ else
     if status ~= 0, fprintf('%s\n', fileread(outputFile)); end
 end
 assert(status == 0, 'Optimized Rapid Accelerator target failed to compile.');
-assert(isfile(target) && ~strcmp(file_hash(target), stockHash), 'Optimized target was not relinked.');
+assert(isfile(target), 'Optimized target was not relinked.');
 end
 
 function path = find_target(model, folder)
@@ -156,11 +183,12 @@ assert(~isempty(paths), 'Cannot find the local Rapid Accelerator target.');
 path = paths(1);
 end
 
-function hex = file_hash(path)
-id = fopen(path, 'rb');
-assert(id >= 0, 'Cannot read %s.', path);
-closeFile = onCleanup(@() fclose(id));
-digest = java.security.MessageDigest.getInstance('SHA-256');
-digest.update(typecast(fread(id, Inf, '*uint8'), 'int8'));
-hex = lower(reshape(dec2hex(typecast(digest.digest(), 'uint8'), 2).', 1, []));
+function stamp = file_stamp(path)
+file = java.io.File(char(path));
+stamp = {string(file.getCanonicalPath()), file.lastModified(), file.length()};
+end
+
+function path = canonical_path(path)
+file = java.io.File(char(path));
+path = string(file.getCanonicalPath());
 end
