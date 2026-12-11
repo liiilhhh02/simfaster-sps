@@ -1,0 +1,19 @@
+# Simulink build products and local runs
+build/
+slprj/
+runs/
+*.slxc
+*.slx
+*.mdl
+*.mat
+*.mex*
+*.dylib
+*.dll
+*.exe
+*.so
+*.o
+*.obj
+*.log
+*.asv
+
+.DS_Store
