@@ -11,6 +11,7 @@ out = [];
 elapsed = NaN;
 project = char(canonical_path(fileparts(mfilename('fullpath'))));
 addpath(project);
+patchKernels = @prepare_rapid_kernels;
 modelFile = canonical_path(modelFile);
 [~, model] = fileparts(modelFile);
 assert(isfile(modelFile), 'Model file not found: %s.', modelFile);
@@ -46,7 +47,7 @@ load_system(modelFile);
 if built
     fprintf('Building Rapid Accelerator target in %s\n', cache);
     buildClock = tic;
-    [target, kernels] = build_target(model, cache, targetFolder);
+    [target, kernels] = build_target(model, cache, targetFolder, patchKernels);
     assert(isequal(file_stamp(modelFile), fingerprint{1}), ...
         'The model file changed during the build. Run again with the saved model.');
     targetStamp = file_stamp(target);
@@ -109,7 +110,7 @@ if strcmp(parent, cacheRoot) && strcmp(fileparts(target), folder) && ...
 end
 end
 
-function [target, kernels] = build_target(model, cache, folder)
+function [target, kernels] = build_target(model, cache, folder, patchKernels)
 before = pwd;
 restoreDirectory = onCleanup(@() cd(before));
 oldOptimization = get_param(model, 'SimCompilerOptimization');
@@ -120,7 +121,7 @@ Simulink.BlockDiagram.buildRapidAcceleratorTarget(model);
 target = find_target(model, folder);
 source = fullfile(folder, model + ".c");
 if isfile(source)
-    kernels = prepare_rapid_kernels(source);
+    kernels = patchKernels(source);
 else
     kernels = strings(1,0);
 end
